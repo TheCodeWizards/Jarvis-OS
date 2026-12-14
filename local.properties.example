@@ -1,0 +1,4 @@
+# Copy this file to local.properties (Android Studio creates sdk.dir automatically)
+# Paste your free Google AI Studio Gemini API Key below (get one at https://aistudio.google.com/apikey)
+# You can also paste it directly inside the app's Settings screen without recompiling.
+GEMINI_API_KEY=PASTE_YOUR_FREE_GEMINI_API_KEY_HERE

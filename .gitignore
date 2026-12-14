@@ -1,0 +1,22 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+*/build/
+app/build/
+app/release/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local configuration & secrets
+local.properties
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/

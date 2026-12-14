@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jarvis-OS</string>
+    <string name="accessibility_service_label">Jarvis-OS Device Control</string>
+    <string name="accessibility_service_description">Allows Jarvis-OS to read active UI screens, click buttons (Install, Send, Play), scroll, and type text on your behalf.</string>
+</resources>
