@@ -30,10 +30,15 @@ class JarvisBrain(
         userText: String,
         onToolExecuted: ((BrainStepEvent) -> Unit)? = null
     ): BrainReply = withContext(Dispatchers.IO) {
+        val cleanedText = userText.trim().replace(
+            Regex("""^(?:hey|ok|hi|hello)?\s*jarvis[\s,:\-]*""", RegexOption.IGNORE_CASE),
+            ""
+        ).trim().ifEmpty { userText.trim() }
+
         val currentSettings = settingsRepository.settings.value
         if (!currentSettings.hasValidApiKey) {
-            val offline = offlineParser.parseAndExecute(userText)
-            val step = BrainStepEvent(offline.toolName, userText, offline.result)
+            val offline = offlineParser.parseAndExecute(cleanedText)
+            val step = BrainStepEvent(offline.toolName, cleanedText, offline.result)
             onToolExecuted?.invoke(step)
             return@withContext BrainReply(
                 spokenResponse = offline.result.summary,
@@ -45,7 +50,7 @@ class JarvisBrain(
         val conversation = mutableListOf(
             GeminiContent(
                 role = "user",
-                parts = listOf(GeminiPart(text = userText))
+                parts = listOf(GeminiPart(text = cleanedText))
             )
         )
         val systemInstruction = GeminiContent(
@@ -178,7 +183,10 @@ class JarvisBrain(
 You are JARVIS-OS, a fast, ultra-capable personal Android voice assistant.
 The user speaks in English, Hindi, or Hinglish (e.g., "Mummy ko call karo", "YouTube pe Arijit chalao", "Play Store se Spotify install karo", "WhatsApp pe Rahul ko hi bhejo").
 Always call the appropriate device control tool(s) immediately when the user wants an action performed on their phone.
-If the user asks about what is currently on screen or asks to click/type/scroll on the current screen, call ui_read_screen first if needed, then ui_click_node / ui_type_text / ui_scroll.
+Important tool rules:
+- When the user wants to search Google or look something up on the web (e.g. "search on Google", "search weather"), ALWAYS call web_search(query). Do NOT call open_app("Google") for searches.
+- For multi-step requests ("do this, then do this"), execute the tools sequentially until all steps are completed.
+- If the user asks about what is currently on screen or asks to click/type/scroll on the current screen, call ui_read_screen first if needed, then ui_click_node / ui_type_text / ui_scroll.
 Keep your final spoken reply concise (1-2 natural sentences) in the same language style the user used.
 """
     }

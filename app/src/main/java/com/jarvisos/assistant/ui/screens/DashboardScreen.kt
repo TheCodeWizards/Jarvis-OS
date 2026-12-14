@@ -84,6 +84,7 @@ fun DashboardScreen(
     onToggleListening: () -> Unit,
     onSubmitCommand: (String) -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
+    onToggleWakeWord: (Boolean) -> Unit,
     onCycleLocale: () -> Unit,
     onClearLogs: () -> Unit
 ) {
@@ -180,7 +181,84 @@ fun DashboardScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Always-On Floating HUD + "Hey Jarvis" Wake Word Quick Bar
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = if (overlayActive && settings.wakeWordEnabled) {
+                Color(0xFF0B2228)
+            } else {
+                JarvisColors.Surface
+            },
+            border = BorderStroke(
+                1.dp,
+                if (overlayActive) JarvisColors.Cyan.copy(alpha = 0.55f) else JarvisColors.Border
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (overlayActive) "Floating HUD Active Over Apps" else "Display Over All Apps + \"Hey Jarvis\"",
+                        color = if (overlayActive) JarvisColors.Cyan else JarvisColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = when {
+                            overlayActive && settings.wakeWordEnabled -> "Listening hands-free for \"Hey Jarvis ...\""
+                            overlayActive -> "Overlay visible (Hey Jarvis paused)"
+                            else -> "Tap to float Jarvis orb & listen everywhere"
+                        },
+                        color = JarvisColors.TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (overlayActive) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (settings.wakeWordEnabled) JarvisColors.Emerald else JarvisColors.SurfaceElevated,
+                            modifier = Modifier.clickable { onToggleWakeWord(!settings.wakeWordEnabled) }
+                        ) {
+                            Text(
+                                text = if (settings.wakeWordEnabled) "HEY ON" else "HEY OFF",
+                                color = if (settings.wakeWordEnabled) JarvisColors.Background else JarvisColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (overlayActive) JarvisColors.Coral.copy(alpha = 0.2f) else JarvisColors.Cyan,
+                        modifier = Modifier.clickable { onToggleOverlay(!overlayActive) }
+                    ) {
+                        Text(
+                            text = if (overlayActive) "STOP HUD" else "START HUD",
+                            color = if (overlayActive) JarvisColors.Coral else JarvisColors.Background,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Interactive Voice Orb Card
         Surface(

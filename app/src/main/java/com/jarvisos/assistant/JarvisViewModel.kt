@@ -35,7 +35,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             CommandLogEntry(
                 type = LogEntryType.ASSISTANT,
                 title = "JARVIS-OS ONLINE",
-                body = "Tap the orb to speak in English or Hindi/Hinglish, or type a command below. Check Permissions to unlock full phone & UI automation."
+                body = "Enable 'Overlay + Hey Jarvis' above to float Jarvis over all apps and trigger hands-free with \"Hey Jarvis ...\", or tap the orb below."
             )
         )
     )
@@ -61,6 +61,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val isSpeaking: StateFlow<Boolean> = voiceManager.isSpeaking
     val partialTranscript: StateFlow<String> = voiceManager.partialText
     val rmsLevel: StateFlow<Float> = voiceManager.rmsLevel
+
+    init {
+        viewModelScope.launch {
+            app.externalLogs.collect { entry ->
+                appendLog(entry)
+            }
+        }
+    }
 
     fun refreshPermissions() {
         _permissions.value = PermissionHelper.captureSnapshot(app)
@@ -137,9 +145,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 PermissionHelper.openOverlaySettings(app)
                 return
             }
+            // Stop local mic if active so FloatingAssistantService gets clean mic ownership
+            if (voiceManager.isListening.value) {
+                voiceManager.stopListening()
+            }
             FloatingAssistantService.start(app)
         } else {
             FloatingAssistantService.stop(app)
+        }
+    }
+
+    fun toggleWakeWord(enable: Boolean) {
+        app.settingsRepository.updateWakeWordEnabled(enable)
+        if (enable && !overlayActive.value && PermissionHelper.isOverlayGranted(app)) {
+            FloatingAssistantService.start(app)
         }
     }
 

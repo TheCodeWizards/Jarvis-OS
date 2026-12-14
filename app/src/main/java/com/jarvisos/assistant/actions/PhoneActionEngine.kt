@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.jarvisos.assistant.accessibility.DeviceControlAccessibilityService
@@ -186,25 +187,44 @@ class PhoneActionEngine(private val context: Context) {
             return ActionExecutionResult(false, "Search query cannot be empty.")
         }
         val encoded = URLEncoder.encode(clean, "UTF-8")
+        val searchUrl = "https://www.google.com/search?q=$encoded"
+
+        // 1. Open Google Search URL directly in default browser (most reliable across all OEMs)
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(browserIntent)) {
+            return ActionExecutionResult(true, "Searching Google for \"$clean\".")
+        }
+
+        // 2. Try explicit installed browsers if no default browser handled CATEGORY_BROWSABLE
+        val pm = context.packageManager
+        val browsers = pm.queryIntentActivities(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")),
+            PackageManager.MATCH_ALL
+        )
+        for (resolveInfo in browsers) {
+            val pkg = resolveInfo.activityInfo?.packageName ?: continue
+            val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl)).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(targeted)) {
+                return ActionExecutionResult(true, "Searching Google for \"$clean\".")
+            }
+        }
+
+        // 3. Fallback to Android ACTION_WEB_SEARCH
         val webSearchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
             putExtra("query", clean)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return try {
-            context.startActivity(webSearchIntent)
-            ActionExecutionResult(true, "Searching the web for \"$clean\".")
-        } catch (_: Exception) {
-            try {
-                val browserIntent = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.google.com/search?q=$encoded")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(browserIntent)
-                ActionExecutionResult(true, "Opened Google search for \"$clean\".")
-            } catch (e: Exception) {
-                ActionExecutionResult(false, "Failed to open web search: ${e.message}")
-            }
+        if (tryStartActivity(webSearchIntent)) {
+            return ActionExecutionResult(true, "Searching the web for \"$clean\".")
         }
+
+        return ActionExecutionResult(false, "No web browser or search app found to run Google search.")
     }
 
     fun openApp(appNameOrPackage: String): ActionExecutionResult {
@@ -214,49 +234,96 @@ class PhoneActionEngine(private val context: Context) {
         }
 
         val pm = context.packageManager
+        val lowerRaw = raw.lowercase()
+
+        // Smart Intent fallbacks for core system apps that may have OEM-specific package names
+        when (lowerRaw) {
+            "google", "google search", "search" -> {
+                pm.getLaunchIntentForPackage("com.google.android.googlequicksearchbox")?.let { launch ->
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (tryStartActivity(launch)) return ActionExecutionResult(true, "Opened Google.")
+                }
+                val urlIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(urlIntent)) return ActionExecutionResult(true, "Opened Google in browser.")
+            }
+            "browser", "internet" -> {
+                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(browserIntent)) return ActionExecutionResult(true, "Opened browser.")
+            }
+            "camera" -> {
+                val camIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(camIntent)) return ActionExecutionResult(true, "Opened Camera.")
+            }
+            "phone", "dialer" -> {
+                val dialIntent = Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(dialIntent)) return ActionExecutionResult(true, "Opened Phone dialer.")
+            }
+        }
 
         // Check direct package name first
         if (raw.contains(".")) {
             pm.getLaunchIntentForPackage(raw)?.let { launch ->
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-                return ActionExecutionResult(true, "Launched $raw.")
+                if (tryStartActivity(launch)) return ActionExecutionResult(true, "Launched $raw.")
             }
         }
 
-        val aliasPackage = APP_ALIASES[raw.lowercase()]
+        val aliasPackage = APP_ALIASES[lowerRaw]
         if (aliasPackage != null) {
             pm.getLaunchIntentForPackage(aliasPackage)?.let { launch ->
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-                return ActionExecutionResult(true, "Opened $raw.")
+                if (tryStartActivity(launch)) return ActionExecutionResult(true, "Opened $raw.")
             }
         }
 
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = pm.queryIntentActivities(launcherIntent, 0)
-        val needle = raw.lowercase()
+        val activities = pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
 
         val exact = activities.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase() == needle
+            it.loadLabel(pm).toString().trim().lowercase() == lowerRaw
         }
         val startsWith = activities.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase().startsWith(needle)
+            it.loadLabel(pm).toString().trim().lowercase().startsWith(lowerRaw)
         }
         val contains = activities.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase().contains(needle)
+            it.loadLabel(pm).toString().trim().lowercase().contains(lowerRaw)
         }
 
         val match = exact ?: startsWith ?: contains
-            ?: return ActionExecutionResult(false, "App \"$raw\" is not installed on this device.")
+        if (match != null) {
+            val pkg = match.activityInfo.packageName
+            val label = match.loadLabel(pm).toString()
+            val launchIntent = pm.getLaunchIntentForPackage(pkg)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(launchIntent)) return ActionExecutionResult(true, "Opened $label.")
+            }
+        }
 
-        val pkg = match.activityInfo.packageName
-        val label = match.loadLabel(pm).toString()
-        val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            ?: return ActionExecutionResult(false, "Cannot launch $label ($pkg).")
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(launchIntent)
-        return ActionExecutionResult(true, "Opened $label.")
+        // Fallback: scan all installed applications and resolve launch intent
+        val installed = pm.getInstalledApplications(PackageManager.MATCH_ALL)
+        for (appInfo in installed) {
+            val label = pm.getApplicationLabel(appInfo).toString().trim()
+            if (label.lowercase() == lowerRaw || label.lowercase().contains(lowerRaw)) {
+                val launch = pm.getLaunchIntentForPackage(appInfo.packageName) ?: continue
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (tryStartActivity(launch)) return ActionExecutionResult(true, "Opened $label.")
+            }
+        }
+
+        return ActionExecutionResult(false, "App \"$raw\" is not installed on this device.")
+    }
+
+    private fun tryStartActivity(intent: Intent): Boolean {
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun setAlarm(hour: Int, minute: Int, label: String = "Jarvis Alarm"): ActionExecutionResult {
@@ -488,13 +555,15 @@ class PhoneActionEngine(private val context: Context) {
             "play store" to "com.android.vending",
             "playstore" to "com.android.vending",
             "chrome" to "com.android.chrome",
+            "google" to "com.google.android.googlequicksearchbox",
             "maps" to "com.google.android.apps.maps",
             "google maps" to "com.google.android.apps.maps",
             "gmail" to "com.google.android.gm",
             "instagram" to "com.instagram.android",
             "spotify" to "com.spotify.music",
             "settings" to "com.android.settings",
-            "telegram" to "org.telegram.messenger"
+            "telegram" to "org.telegram.messenger",
+            "calculator" to "com.google.android.calculator"
         )
     }
 }

@@ -167,6 +167,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSubmitCommand = viewModel::submitCommand,
                                 onToggleOverlay = viewModel::toggleOverlay,
+                                onToggleWakeWord = viewModel::toggleWakeWord,
                                 onCycleLocale = {
                                     val next = when (settings.recognitionLocale) {
                                         SettingsRepository.LOCALE_EN_IN -> SettingsRepository.LOCALE_HI_IN

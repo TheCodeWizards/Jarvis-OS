@@ -16,7 +16,7 @@ class OfflineCommandParser(private val actionEngine: PhoneActionEngine) {
     )
 
     fun parseAndExecute(rawInput: String): OfflineOutcome {
-        val input = rawInput.trim()
+        val input = stripWakeWord(rawInput).trim()
         val lower = input.lowercase()
 
         // 1. Global Navigation Actions
@@ -123,7 +123,25 @@ class OfflineCommandParser(private val actionEngine: PhoneActionEngine) {
             }
         }
 
-        // 10. Web Search
+        // 10. Web Search (supports "search X on google", "search on google for X", "google X", Hinglish)
+        Regex(
+            """^(?:search\s+(?:on\s+google\s+(?:for|about)?\s*|google\s+(?:for|about)?\s*)?(.+?)|(.+?)\s+on\s+google)$""",
+            RegexOption.IGNORE_CASE
+        ).find(input)?.let { m ->
+            val q = (m.groupValues[1].ifBlank { m.groupValues[2] })
+                .replace(Regex("""\s+on\s+google$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (q.isNotEmpty() && !lower.contains("youtube")) {
+                return OfflineOutcome(true, "web_search", actionEngine.webSearch(q))
+            }
+        }
+        Regex("""^google\s+(?:pe|par|mein)?\s*(.+?)\s*(?:search\s+karo|dhundo|batao)?$""", RegexOption.IGNORE_CASE)
+            .find(input)?.let { m ->
+                val q = m.groupValues[1].trim()
+                if (q.isNotEmpty()) {
+                    return OfflineOutcome(true, "web_search", actionEngine.webSearch(q))
+                }
+            }
         Regex("""^(?:google|search(?:\s+for)?)\s+(.+)$""", RegexOption.IGNORE_CASE)
             .find(input)?.let { m ->
                 return OfflineOutcome(true, "web_search", actionEngine.webSearch(m.groupValues[1]))
@@ -180,5 +198,12 @@ class OfflineCommandParser(private val actionEngine: PhoneActionEngine) {
                 summary = "Offline mode couldn't match \"$input\". Add a free Gemini API key in Settings for full natural-language AI control, or use commands like 'Call Mom', 'Open WhatsApp', 'Play Arijit on YouTube', 'Set timer for 5 minutes'."
             )
         )
+    }
+
+    private fun stripWakeWord(text: String): String {
+        return text.trim().replace(
+            Regex("""^(?:hey|ok|hi|hello)?\s*jarvis[\s,:\-]*""", RegexOption.IGNORE_CASE),
+            ""
+        ).trim()
     }
 }

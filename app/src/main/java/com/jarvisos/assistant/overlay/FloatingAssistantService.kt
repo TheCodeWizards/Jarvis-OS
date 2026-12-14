@@ -14,7 +14,9 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
@@ -31,6 +33,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.jarvisos.assistant.JarvisApplication
 import com.jarvisos.assistant.MainActivity
+import com.jarvisos.assistant.model.CommandLogEntry
+import com.jarvisos.assistant.model.LogEntryType
 import com.jarvisos.assistant.voice.VoiceAssistantManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,16 +52,25 @@ class FloatingAssistantService : Service() {
     private lateinit var app: JarvisApplication
     private lateinit var voiceManager: VoiceAssistantManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var rootView: LinearLayout? = null
     private var collapsedOrb: TextView? = null
     private var expandedPanel: LinearLayout? = null
     private var statusText: TextView? = null
     private var micButton: Button? = null
+    private var wakeToggleBtn: Button? = null
     private var inputField: EditText? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private var isExpanded = false
+    private var isProcessingCommand = false
+    private var manualPushToTalk = false
+    private var awaitingWakeFollowUpUntilMs = 0L
+
+    private val wakeRestartRunnable = Runnable {
+        maybeStartWakeCycle()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,27 +82,52 @@ class FloatingAssistantService : Service() {
         voiceManager = VoiceAssistantManager(
             context = this,
             onFinalTranscript = { transcript ->
-                statusText?.text = "You: $transcript"
-                executeOverlayCommand(transcript)
+                handleRecognizedSpeech(transcript)
             },
             onRecognitionError = { err ->
-                statusText?.text = err
-                updateMicButtonLabel(false)
+                if (manualPushToTalk) {
+                    statusText?.text = err
+                    manualPushToTalk = false
+                }
+                updateOrbVisual()
+                scheduleWakeRestart(delayMs = 700L)
             }
         )
 
         serviceScope.launch {
             voiceManager.isListening.collect { listening ->
                 updateMicButtonLabel(listening)
-                if (listening) {
+                updateOrbVisual()
+                if (listening && manualPushToTalk) {
                     statusText?.text = "Listening (${app.settingsRepository.settings.value.recognitionLocale})..."
                 }
             }
         }
         serviceScope.launch {
+            voiceManager.isSpeaking.collect { speaking ->
+                if (!speaking) {
+                    scheduleWakeRestart(delayMs = 450L)
+                }
+            }
+        }
+        serviceScope.launch {
             voiceManager.partialText.collect { partial ->
-                if (partial.isNotBlank()) {
+                if (partial.isNotBlank() && (manualPushToTalk || isWakeFollowUpActive())) {
                     statusText?.text = partial
+                }
+            }
+        }
+        serviceScope.launch {
+            app.settingsRepository.settings.collect { s ->
+                updateWakeToggleButton(s.wakeWordEnabled)
+                updateOrbVisual()
+                if (s.wakeWordEnabled) {
+                    scheduleWakeRestart(delayMs = 350L)
+                } else {
+                    mainHandler.removeCallbacks(wakeRestartRunnable)
+                    if (!manualPushToTalk && voiceManager.isListening.value) {
+                        voiceManager.stopListening()
+                    }
                 }
             }
         }
@@ -104,16 +142,19 @@ class FloatingAssistantService : Service() {
         createOverlayView()
         _isOverlayActive.value = true
         app.settingsRepository.updateOverlayEnabled(true)
+        scheduleWakeRestart(delayMs = 600L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
+        when (intent?.action) {
+            ACTION_STOP -> stopSelf()
+            ACTION_REFRESH_WAKE -> scheduleWakeRestart(delayMs = 300L)
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         _isOverlayActive.value = false
         app.settingsRepository.updateOverlayEnabled(false)
         rootView?.let {
@@ -126,6 +167,84 @@ class FloatingAssistantService : Service() {
         voiceManager.release()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isWakeFollowUpActive(): Boolean {
+        return System.currentTimeMillis() < awaitingWakeFollowUpUntilMs
+    }
+
+    private fun maybeStartWakeCycle() {
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        val settings = app.settingsRepository.settings.value
+        if (!settings.wakeWordEnabled && !isWakeFollowUpActive()) return
+        if (!hasAudioPermission()) return
+        if (isProcessingCommand || voiceManager.isSpeaking.value || voiceManager.isListening.value) return
+
+        voiceManager.startListening(settings.recognitionLocale)
+    }
+
+    private fun scheduleWakeRestart(delayMs: Long) {
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        val settings = app.settingsRepository.settings.value
+        if (settings.wakeWordEnabled || isWakeFollowUpActive()) {
+            mainHandler.postDelayed(wakeRestartRunnable, delayMs)
+        }
+    }
+
+    private fun handleRecognizedSpeech(transcript: String) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) {
+            manualPushToTalk = false
+            scheduleWakeRestart(450L)
+            return
+        }
+
+        // Case 1: User tapped Speak button manually or is in active follow-up window after "Hey Jarvis"
+        if (manualPushToTalk || isWakeFollowUpActive()) {
+            manualPushToTalk = false
+            awaitingWakeFollowUpUntilMs = 0L
+            val stripped = stripWakePrefix(clean).ifBlank { clean }
+            statusText?.text = "You: $stripped"
+            executeOverlayCommand(stripped)
+            return
+        }
+
+        // Case 2: Continuous Wake-Word Mode ("Hey Jarvis ...")
+        val wakeMatch = WAKE_REGEX.find(clean)
+        if (wakeMatch != null) {
+            val commandAfterWake = clean.substring(wakeMatch.range.last + 1)
+                .trim(' ', ',', '.', ':', '-', '!')
+            if (commandAfterWake.isNotBlank()) {
+                statusText?.text = "Hey Jarvis -> $commandAfterWake"
+                executeOverlayCommand(commandAfterWake)
+            } else {
+                awaitingWakeFollowUpUntilMs = System.currentTimeMillis() + 10_000L
+                statusText?.text = "Yes? Speak your command..."
+                val settings = app.settingsRepository.settings.value
+                if (settings.ttsEnabled) {
+                    voiceManager.speak("Yes?", settings.recognitionLocale)
+                } else {
+                    scheduleWakeRestart(300L)
+                }
+            }
+        } else {
+            // Ignored ambient speech without "Hey Jarvis"; resume listening silently
+            scheduleWakeRestart(400L)
+        }
+    }
+
+    private fun stripWakePrefix(text: String): String {
+        return text.trim().replace(
+            Regex("""^(?:hey|ok|hi|hello)?\s*(?:jarvis|jarvish|service|हे\s*जार्विस|जार्विस)[\s,:\-]*""", RegexOption.IGNORE_CASE),
+            ""
+        ).trim()
     }
 
     private fun startAsForeground() {
@@ -155,7 +274,7 @@ class FloatingAssistantService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Jarvis-OS HUD Active")
-            .setContentText("Tap the floating orb anywhere to issue voice commands.")
+            .setContentText("Say \"Hey Jarvis\" or tap the floating orb over any app.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openAppIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Hide HUD", stopIntent)
@@ -163,11 +282,13 @@ class FloatingAssistantService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val serviceType = if (hasAudioPermission()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            }
+            startForeground(NOTIFICATION_ID, notification, serviceType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -178,7 +299,7 @@ class FloatingAssistantService : Service() {
             orientation = LinearLayout.VERTICAL
         }
 
-        val orbSize = dp(56)
+        val orbSize = dp(58)
         val orb = TextView(this).apply {
             text = "J"
             gravity = Gravity.CENTER
@@ -199,10 +320,10 @@ class FloatingAssistantService : Service() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#F20B1320"))
+                setColor(Color.parseColor("#F50B1320"))
                 setStroke(dp(1), Color.parseColor("#00E5FF"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(270), LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(280), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -233,14 +354,14 @@ class FloatingAssistantService : Service() {
         headerRow.addView(closeBtn)
 
         val status = TextView(this).apply {
-            text = "Ready for voice or text command."
+            text = "Say \"Hey Jarvis...\" or tap Speak."
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(8), 0, dp(8))
         }
 
         val editBox = EditText(this).apply {
-            hint = "Command (e.g. Call Mom)"
+            hint = "Command (e.g. Search IPL on Google)"
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -291,6 +412,20 @@ class FloatingAssistantService : Service() {
             }
         }
 
+        val wakeBtn = Button(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply {
+                topMargin = dp(6)
+            }
+            setOnClickListener {
+                val current = app.settingsRepository.settings.value.wakeWordEnabled
+                app.settingsRepository.updateWakeWordEnabled(!current)
+            }
+        }
+
         editBox.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 val cmd = editBox.text.toString().trim()
@@ -311,6 +446,7 @@ class FloatingAssistantService : Service() {
         panel.addView(status)
         panel.addView(editBox)
         panel.addView(btnRow)
+        panel.addView(wakeBtn)
 
         container.addView(orb)
         container.addView(panel)
@@ -334,10 +470,13 @@ class FloatingAssistantService : Service() {
         expandedPanel = panel
         statusText = status
         micButton = micBtn
+        wakeToggleBtn = wakeBtn
         inputField = editBox
         layoutParams = params
 
         windowManager.addView(container, params)
+        updateWakeToggleButton(app.settingsRepository.settings.value.wakeWordEnabled)
+        updateOrbVisual()
     }
 
     private fun setupOrbTouchListener(orb: View, params: WindowManager.LayoutParams) {
@@ -393,35 +532,108 @@ class FloatingAssistantService : Service() {
     }
 
     private fun toggleOverlayListening() {
-        val hasAudio = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasAudio) {
-            statusText?.text = "Grant Microphone permission in Jarvis-OS first."
+        if (!hasAudioPermission()) {
+            statusText?.text = "Grant Microphone permission in Jarvis-OS Setup tab first."
             return
         }
-        if (voiceManager.isListening.value) {
+        if (manualPushToTalk && voiceManager.isListening.value) {
+            manualPushToTalk = false
             voiceManager.stopListening()
         } else {
-            voiceManager.startListening(app.settingsRepository.settings.value.recognitionLocale)
+            manualPushToTalk = true
+            mainHandler.removeCallbacks(wakeRestartRunnable)
+            if (voiceManager.isListening.value) {
+                voiceManager.stopListening()
+            }
+            mainHandler.postDelayed({
+                voiceManager.startListening(app.settingsRepository.settings.value.recognitionLocale)
+            }, 150L)
         }
     }
 
     private fun executeOverlayCommand(command: String) {
-        statusText?.text = "Processing..."
+        isProcessingCommand = true
+        mainHandler.removeCallbacks(wakeRestartRunnable)
+        updateOrbVisual()
+        statusText?.text = "Executing: $command"
+
+        app.emitExternalLog(
+            CommandLogEntry(
+                type = LogEntryType.USER,
+                title = "HUD / HEY JARVIS",
+                body = command
+            )
+        )
+
         serviceScope.launch {
-            val reply = app.jarvisBrain.processCommand(command)
-            statusText?.text = reply.spokenResponse
-            val settings = app.settingsRepository.settings.value
-            if (settings.ttsEnabled) {
-                voiceManager.speak(reply.spokenResponse, settings.recognitionLocale)
+            try {
+                val reply = app.jarvisBrain.processCommand(command) { step ->
+                    app.emitExternalLog(
+                        CommandLogEntry(
+                            type = LogEntryType.TOOL_CALL,
+                            title = "TOOL • ${step.toolName}",
+                            body = "${if (step.result.success) "✓" else "✗"} ${step.result.summary}"
+                        )
+                    )
+                }
+                app.emitExternalLog(
+                    CommandLogEntry(
+                        type = LogEntryType.ASSISTANT,
+                        title = if (reply.usedOfflineFallback) "JARVIS (OFFLINE)" else "JARVIS-OS",
+                        body = reply.spokenResponse,
+                        isOfflineFallback = reply.usedOfflineFallback
+                    )
+                )
+                statusText?.text = reply.spokenResponse
+                val settings = app.settingsRepository.settings.value
+                if (settings.ttsEnabled) {
+                    voiceManager.speak(reply.spokenResponse, settings.recognitionLocale)
+                } else {
+                    scheduleWakeRestart(450L)
+                }
+            } finally {
+                isProcessingCommand = false
+                updateOrbVisual()
+                if (!voiceManager.isSpeaking.value) {
+                    scheduleWakeRestart(550L)
+                }
             }
         }
     }
 
     private fun updateMicButtonLabel(listening: Boolean) {
-        micButton?.text = if (listening) "Listening..." else "Speak"
+        micButton?.text = if (listening && manualPushToTalk) "Listening..." else "Speak"
+    }
+
+    private fun updateWakeToggleButton(enabled: Boolean) {
+        wakeToggleBtn?.apply {
+            text = if (enabled) "Hey Jarvis Mode: ON (Tap to Pause)" else "Hey Jarvis Mode: OFF (Tap to Enable)"
+            setTextColor(if (enabled) Color.parseColor("#070B12") else Color.parseColor("#E2E8F0"))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(
+                    if (enabled) Color.parseColor("#10B981") else Color.parseColor("#1E293B")
+                )
+            }
+        }
+    }
+
+    private fun updateOrbVisual() {
+        val wakeOn = app.settingsRepository.settings.value.wakeWordEnabled && hasAudioPermission()
+        val strokeColor = when {
+            isProcessingCommand -> Color.parseColor("#10B981")
+            wakeOn -> Color.parseColor("#00E5FF")
+            else -> Color.parseColor("#64748B")
+        }
+        collapsedOrb?.apply {
+            text = if (wakeOn) "J•" else "J"
+            setTextColor(strokeColor)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#EE0B1320"))
+                setStroke(dp(2), strokeColor)
+            }
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -435,6 +647,12 @@ class FloatingAssistantService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 4201
         const val ACTION_STOP = "com.jarvisos.assistant.STOP_OVERLAY"
+        const val ACTION_REFRESH_WAKE = "com.jarvisos.assistant.REFRESH_WAKE"
+
+        private val WAKE_REGEX = Regex(
+            """\b(?:hey|ok|hi|hello)?\s*(?:jarvis|jarvish|service|जार्विस)\b""",
+            RegexOption.IGNORE_CASE
+        )
 
         private val _isOverlayActive = MutableStateFlow(false)
         val isOverlayActive: StateFlow<Boolean> = _isOverlayActive.asStateFlow()

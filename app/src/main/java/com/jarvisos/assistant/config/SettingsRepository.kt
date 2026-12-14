@@ -11,7 +11,8 @@ data class JarvisSettings(
     val modelName: String,
     val recognitionLocale: String,
     val ttsEnabled: Boolean,
-    val overlayEnabled: Boolean
+    val overlayEnabled: Boolean,
+    val wakeWordEnabled: Boolean
 ) {
     val hasValidApiKey: Boolean
         get() = apiKey.isNotBlank() &&
@@ -40,7 +41,8 @@ class SettingsRepository(context: Context) {
                 ?: Secrets.DEFAULT_GEMINI_MODEL,
             recognitionLocale = prefs.getString(KEY_LOCALE, LOCALE_EN_IN) ?: LOCALE_EN_IN,
             ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true),
-            overlayEnabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, false)
+            overlayEnabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, false),
+            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, true)
         )
     }
 
@@ -71,6 +73,11 @@ class SettingsRepository(context: Context) {
         _settings.value = loadSettings()
     }
 
+    fun updateWakeWordEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, enabled).apply()
+        _settings.value = loadSettings()
+    }
+
     companion object {
         private const val PREFS_NAME = "jarvis_os_prefs"
         private const val KEY_API_KEY = "gemini_api_key"
@@ -78,6 +85,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_LOCALE = "recognition_locale"
         private const val KEY_TTS_ENABLED = "tts_enabled"
         private const val KEY_OVERLAY_ENABLED = "overlay_enabled"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
 
         const val LOCALE_EN_IN = "en-IN"
         const val LOCALE_HI_IN = "hi-IN"
